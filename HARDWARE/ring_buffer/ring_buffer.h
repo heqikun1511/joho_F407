@@ -11,8 +11,8 @@
 typedef struct
 {  
     uint8_t *buffer; // 缓冲区
-    uint16_t head; // 队首指针
-    uint16_t tail; // 队尾指针
+    volatile uint16_t head; // 队首指针（可由中断/主循环并发访问）
+    volatile uint16_t tail; // 队尾指针（可由中断/主循环并发访问）
     uint16_t size; // 环形队列的尺寸
 } RingBufferTypeDef;
 
@@ -70,4 +70,3 @@ void RingBuffer_WriteFloat(RingBufferTypeDef *ringBuf, float value);
 uint8_t RingBuffer_GetChecksum(RingBufferTypeDef *ringBuf);
 
 #endif
-

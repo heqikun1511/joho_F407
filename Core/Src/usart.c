@@ -43,7 +43,7 @@ static void TX_Enable(void)
     HAL_GPIO_Init(GPIOB, &gpio);
 }
 
-/* 半双工: 发送后PB10切输入(高阻),S线稳定无噪声 */
+/* 半双工: 发送后PB10切输入(高阻),外部上拉稳定S线 */
 static void TX_Release(void)
 {
     GPIO_InitTypeDef gpio = {0};

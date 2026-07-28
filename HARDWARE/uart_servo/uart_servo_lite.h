@@ -1,3 +1,6 @@
+#ifndef __UART_SERVO_LITE_H
+#define __UART_SERVO_LITE_H
+
 #include "stm32f4xx.h"
 #include "usart.h"
 #include "sys_tick.h"
@@ -16,6 +19,9 @@
 #define JOHO_STATUS_SIZE_TOO_BIG 5 // 接收的size超出JOHO_PACK_RESPONSE_MAX_SIZE范围
 #define JOHO_STATUS_CHECKSUM_ERROR 6 // 校验和错误
 #define JOHO_STATUS_ID_NOT_MATCH 7 // 接收的舵机ID与期望的舵机ID不匹配
+#define JOHO_STATUS_INVALID_ARGUMENT 8 // 参数或舵机ID无效
+#define JOHO_STATUS_LENGTH_ERROR 9 // 响应数据长度与请求不一致
+#define JOHO_STATUS_SERVO_ERROR 10 // 舵机响应状态字非0
 
 
 //指令类型
@@ -24,14 +30,24 @@
 #define CMDType_Write 3
 #define CMDType_SyncWrite 0x83  // 同步写 (多个舵机不同角度, 一次指令)
 
-// 同步写每个包最多支持的舵机数
-// 受 pkg.content[50] 限制: 2(reg+len) + count*5 ≤ 50 → count ≤ 9
-#define SYNC_WRITE_MAX_SERVOS 9
+// 8个双轴关节共16只舵机可在一个同步写包中更新
+#define SYNC_WRITE_MAX_SERVOS 16
 
-#define JOHO_US_NUM 254 //舵机ID最大值
+#define JOHO_SERVO_ID_MAX 250 // 厂家协议规定的舵机ID上限
+#define JOHO_BROADCAST_ID 0xFE
+#define JOHO_US_NUM JOHO_SERVO_ID_MAX
 
-// 串口通讯超时时间 (原100ms, 增加到500ms保证充分等待)
-#define JOHO_TIMEOUT_MS 500
+// 115200bps下正常应答仅需数毫秒；较短超时可避免掉线舵机拖死步态循环
+#define JOHO_TIMEOUT_MS 50
+
+// 读寄存器失败后的总尝试次数
+#define JOHO_READ_ATTEMPTS 2
+
+// 本项目实测使用的状态寄存器，可按具体舵机手册在此调整
+#define JOHO_REG_PRESENT_POSITION 0x38
+#define JOHO_REG_PRESENT_VOLTAGE  0x3E
+#define JOHO_REG_PRESENT_TEMP     0x3F
+#define JOHO_REG_PRESENT_CURRENT  0x2E
 
 // 注意: JOHO舵机协议使用Big Endian(大端字节序/大端格式)
 // 即多字节数据时: 高字节在前(低地址), 低字节在后(高地址)
@@ -40,7 +56,7 @@
 #define JOHO_PACK_RESPONSE_HEADER		0xf5ff
 
 // 接收的响应数据包最长的长度
-#define JOHO_PACK_RESPONSE_MAX_SIZE 50
+#define JOHO_PACK_RESPONSE_MAX_SIZE 96
 
 // 帧头接收完成的标志位
 #define JOHO_RECV_FLAG_HEADER 0x01
@@ -109,17 +125,27 @@ void USL_SyncWriteAngles(Usart_DataTypeDef *usart,
 
 uint16_t USL_GETPositionVal(Usart_DataTypeDef *usart, uint8_t servo_id);
 
-// 读取舵机供电电压 (返回 0.1V 单位, 失败返回 0xFFFF)
+/**
+ * @brief 读取任意寄存器，并验证响应帧头、ID、状态、长度和校验和
+ * @return JOHO_STATUS_SUCCESS 或具体错误码
+ */
+JOHO_STATUS USL_ReadRegisters(Usart_DataTypeDef *usart, uint8_t servo_id,
+                              uint8_t reg_addr, uint8_t data_len,
+                              uint8_t *data);
+
+// 读取舵机供电电压原始值 (厂家表标注单位V, 失败返回0xFFFF)
 uint16_t USL_GetVoltage(Usart_DataTypeDef *usart, uint8_t servo_id);
 
 // 读取舵机电流 (有符号, 返回 0.1A? 单位取决于具体舵机, 失败返回 0xFFFF)
 int16_t USL_GetCurrent(Usart_DataTypeDef *usart, uint8_t servo_id);
 
-// 批量读取: 一次通讯获取角度+电压+温度+电流 (更高效)
-// position[0-4095], voltage[0.1V], current[mA], temperature[°C]
+// 读取完整状态。当前舵机单次最多读2字节，因此内部按字段分次读取。
+// position[0-4095], voltage[V], current[mA], temperature[°C]
 // 返回 0=成功, 非0=错误码
 uint8_t USL_GetServoStatus(Usart_DataTypeDef *usart, uint8_t servo_id,
                            uint16_t *position, uint16_t *voltage,
                            int16_t *current, int8_t *temperature);
 
 void SET_Torque(Usart_DataTypeDef *usart, uint8_t servo_id,uint8_t isopen);
+
+#endif /* __UART_SERVO_LITE_H */

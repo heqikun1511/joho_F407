@@ -41,7 +41,7 @@ static void DumpAllRxBytes(const char *label)
 void RunServoTest(void)
 {
     printf("\r\n========================================\r\n");
-    printf("  舵机通讯裸数据测试\r\n");
+    printf("  Servo UART Raw Data Test\r\n");
     printf("========================================\r\n");
     
     // 先清空缓冲区
@@ -116,7 +116,7 @@ void RunServoTest(void)
     uint8_t readPkt[8];
     readPkt[0] = 0xFF; readPkt[1] = 0xFF;
     readPkt[2] = 0x01;  // ID=1
-    readPkt[3] = 0x04;  // size=4
+    readPkt[3] = 0x04;  // size=
     readPkt[4] = 0x02;  // CMDType_Read
     readPkt[5] = 0x38;  // 寄存器地址(角度)
     readPkt[6] = 0x02;  // 读取2字节
@@ -134,160 +134,480 @@ void RunServoTest(void)
     DumpAllRxBytes("After Read +250ms");
     
     printf("\r\n========================================\r\n");
-    printf("  裸数据测试完成\r\n");
+    printf("  Raw Data Test Complete\r\n");
     printf("========================================\r\n");
 }
 
 /**
- * @brief 快速Ping - 用短超时(50ms)扫描用，避免全局JOHO_TIMEOUT_MS(500ms)拖慢
- */
-static JOHO_STATUS FastPing(Usart_DataTypeDef *usart, uint8_t servo_id)
-{
-    /* 发送Ping请求 */
-    JOHO_PackageBuild_Send(usart, servo_id, 2, CMDType_Ping, NULL);
-    SysTick_DelayMs(5);
-
-    /* 用短超时50ms快速检查响应 */
-    PackageTypeDef pkg;
-    pkg.status = 0;
-    uint8_t bIdx = 0;
-    uint16_t header = 0;
-
-    SysTick_CountdownBegin(50);  /* 短超时50ms */
-
-    while (!SysTick_CountdownIsTimeout()) {
-        if (RingBuffer_GetByteUsed(usart->recvBuf) == 0) continue;
-
-        if (pkg.status == JOHO_RECV_FLAG_CONTENT) {
-            pkg.checksum = RingBuffer_ReadByte(usart->recvBuf);
-            pkg.status |= JOHO_RECV_FLAG_CHECKSUM;
-            if (JOHO_CalcChecksum(&pkg) == pkg.checksum) {
-                SysTick_CountdownCancel();
-                return (pkg.usId == servo_id) ? JOHO_STATUS_SUCCESS : JOHO_STATUS_ID_NOT_MATCH;
-            }
-            return JOHO_STATUS_CHECKSUM_ERROR;
-        } else if (pkg.status == JOHO_RECV_FLAG_SSTAT) {
-            pkg.content[bIdx] = RingBuffer_ReadByte(usart->recvBuf);
-            bIdx++;
-            if (bIdx == (pkg.size - 2)) pkg.status = JOHO_RECV_FLAG_CONTENT;
-        } else if (pkg.status == JOHO_RECV_FLAG_SIZE) {
-            pkg.sstat = RingBuffer_ReadByte(usart->recvBuf);
-            pkg.status = JOHO_RECV_FLAG_SSTAT;
-            if ((pkg.size - 2) == 0) pkg.status = JOHO_RECV_FLAG_CONTENT;
-        } else if (pkg.status == JOHO_RECV_FLAG_US_ID) {
-            pkg.size = RingBuffer_ReadByte(usart->recvBuf);
-            if (pkg.size > (JOHO_PACK_RESPONSE_MAX_SIZE - 5)) {
-                SysTick_CountdownCancel();
-                return JOHO_STATUS_SIZE_TOO_BIG;
-            }
-            pkg.status = JOHO_RECV_FLAG_SIZE;
-        } else if (pkg.status == JOHO_RECV_FLAG_HEADER) {
-            pkg.usId = RingBuffer_ReadByte(usart->recvBuf);
-            if (pkg.usId > JOHO_US_NUM) {
-                SysTick_CountdownCancel();
-                return JOHO_STATUS_UNKOWN_US_ID;
-            }
-            pkg.status = JOHO_RECV_FLAG_US_ID;
-        } else {
-            uint8_t byte = RingBuffer_ReadByte(usart->recvBuf);
-            if (header == 0) {
-                if (byte == 0xF5 || byte == 0xFF) header = byte;
-            } else {
-                uint16_t hdrBE = (header << 8) | byte;
-                uint16_t hdrLE = (byte << 8) | header;
-                if (hdrBE == JOHO_PACK_RESPONSE_HEADER || hdrLE == JOHO_PACK_RESPONSE_HEADER) {
-                    pkg.header = JOHO_PACK_RESPONSE_HEADER;
-                    pkg.status = JOHO_RECV_FLAG_HEADER;
-                } else if (byte == 0xF5 || byte == 0xFF) {
-                    header = byte;
-                } else {
-                    header = 0;
-                }
-            }
-        }
-    }
-    return JOHO_STATUS_TIMEOUT;
-}
-
-/**
- * @brief 扫描舵机ID（1~max_scan），报告所有响应舵机
+ * @brief Scan servo IDs 1~20 using Ping.
  *
- * 使用快速Ping（50ms超时），254个ID约12秒完成扫描。
+ * Ping works now (Test 2 shows FF F5 01 02 00 FC).
+ * Strategy: clear → send Ping → wait 10ms → USL_RecvPackage.
+ * USL_RecvPackage's frame detector skips echo bytes and finds FF F5.
  *
- * @param found_ids 输出：已找到的舵机ID数组（需至少 max_scan 字节）
- * @param max_scan  最大扫描ID（通常254）
- * @return 找到的舵机数量
+ * @param found_ids Output: array of found servo IDs
+ * @param max_scan  Max ID to scan
+ * @return Number of servos found
  */
 uint8_t ScanAllServoIDs(uint8_t *found_ids, uint8_t max_scan)
 {
     uint8_t count = 0;
     
     printf("\r\n========================================\r\n");
-    printf("  舵机ID全面扫描 (1~%u)\r\n", max_scan);
-    printf("========================================\r\n");
-    printf("  请确保所有舵机已上电并连接到总线\r\n");
-    printf("  使用快速扫描(每ID等待50ms)...\r\n\r\n");
+    printf("  Servo Ping Scan (1~%u)\r\n", max_scan);
+    printf("========================================\n\n");
     
     for (uint8_t id = 1; id <= max_scan; id++) {
-        /* Ping前清空缓冲区，避免残留数据干扰 */
         RingBuffer_Reset(servoUsart->recvBuf);
         
-        JOHO_STATUS status = FastPing(servoUsart, id);
+        /* Send Ping */
+        JOHO_PackageBuild_Send(servoUsart, id, 2, CMDType_Ping, NULL);
+        SysTick_DelayMs(10);
         
-        if (status == JOHO_STATUS_SUCCESS) {
+        /* Receive response (USL_RecvPackage skips echo, finds FF F5) */
+        PackageTypeDef pkg;
+        JOHO_STATUS status = USL_RecvPackage(servoUsart, &pkg);
+        
+        printf("  ID=%2u: ", id);
+        if (status == JOHO_STATUS_SUCCESS && pkg.usId == id) {
             found_ids[count++] = id;
-            
-            /* 读取电压 */
-            uint16_t voltage = USL_GetVoltage(servoUsart, id);
-            
-            printf("  >>> ID=%3u: 响应成功!", id);
-            if (voltage != 0xFFFF) {
-                printf(" 电压=%u.%uV", voltage / 10, voltage % 10);
-            } else {
-                printf(" 电压=读取失败");
-            }
-            printf("\r\n");
+            printf("OK\n");
         } else {
-            /* 每50个ID输出一个'.'作为进度指示 */
-            if (id % 50 == 0) {
-                printf("  已扫描到 ID=%u...\r\n", id);
-            }
+            printf("err=%d\n", status);
         }
     }
     
-    printf("\r\n========================================\r\n");
-    printf("  扫描完成！共找到 %u 个舵机\r\n", count);
+    printf("\n========================================\n");
+    printf("  Found %u servo(s)\n", count);
     if (count > 0) {
-        printf("  找到的舵机ID: ");
+        printf("  Servo IDs: ");
         for (uint8_t i = 0; i < count; i++) {
             printf("%u", found_ids[i]);
             if (i < count - 1) printf(", ");
         }
-        printf("\r\n");
-        
-        printf("\r\n  各舵机详细信息:\r\n");
-        for (uint8_t i = 0; i < count; i++) {
-            uint8_t sid = found_ids[i];
-            uint16_t voltage = USL_GetVoltage(servoUsart, sid);
-            int16_t  current = USL_GetCurrent(servoUsart, sid);
-            uint16_t pos     = USL_GETPositionVal(servoUsart, sid);
-            
-            printf("    ID=%2u: ", sid);
-            if (voltage != 0xFFFF) printf("电压=%u.%uV  ", voltage / 10, voltage % 10);
-            else                   printf("电压=N/A  ");
-            if (current != 0x7FFF && current != 0xFFFF) printf("电流=%d  ", current);
-            else                                        printf("电流=N/A  ");
-            if (pos != 0xFFFF) printf("角度=%u(0~4095)", pos);
-            else               printf("角度=N/A");
-            printf("\r\n");
-        }
-    } else {
-        printf("  未找到任何舵机，请检查：\r\n");
-        printf("    1. 舵机供电是否正常\r\n");
-        printf("    2. USART3接线(PB10=TX, PB11=RX)\r\n");
-        printf("    3. 转接板是否正常工作\r\n");
+        printf("\n");
     }
-    printf("========================================\r\n");
+    printf("========================================\n");
     
     return count;
+}
+
+/* Scan raw bytes for FF F5 pattern (more robust than USL_RecvPackage) */
+static uint8_t ScanRawForFF_F5(uint8_t servo_id)
+{
+    uint16_t avail = RingBuffer_GetByteUsed(servoUsart->recvBuf);
+    if (avail < 4) return 0;  /* need at least header(2)+ID(1)+size(1) */
+    
+    for (uint16_t i = 0; i < avail - 1; i++) {
+        uint8_t b0 = RingBuffer_GetValueByIndex(servoUsart->recvBuf, i);
+        uint8_t b1 = RingBuffer_GetValueByIndex(servoUsart->recvBuf, i + 1);
+        
+        /* Check for FF F5 (both byte orders) */
+        if ((b0 == 0xF5 && b1 == 0xFF) || (b0 == 0xFF && b1 == 0xF5)) {
+            /* Found header, check ID at position i+2 */
+            if (i + 2 < avail) {
+                uint8_t id = RingBuffer_GetValueByIndex(servoUsart->recvBuf, i + 2);
+                if (id == servo_id) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+/**
+ * @brief Detect all servos on the bus and assign sequential IDs.
+ *
+ * Handles the case where multiple servos all have the factory default ID=1.
+ * Uses raw byte scanning for FF F5 instead of USL_RecvPackage for robustness.
+ *
+ * Process:
+ *   Phase 1: Repeatedly Ping ID=1, relocate found servo to temp ID
+ *   Phase 2: Reassign all to sequential IDs (1,2,3...)
+ *
+ * @return Number of servos detected
+ */
+uint8_t DetectAndAssignIDs(void)
+{
+    uint8_t found = 0;
+    uint8_t temp_id = 200;
+    
+    printf("\r\n========================================\r\n");
+    printf("  Servo ID Detection & Assignment\r\n");
+    printf("========================================\n");
+    printf("  Scanning for servos with duplicate ID=1...\n\n");
+    
+    /* ===== Phase 1: Relocate each ID=1 servo to a temp ID ===== */
+    while (1) {
+        uint8_t detected = 0;
+        
+        /* Try up to 3 times with longer wait for servo to respond */
+        for (uint8_t attempt = 0; attempt < 3; attempt++) {
+            RingBuffer_Reset(servoUsart->recvBuf);
+            JOHO_PackageBuild_Send(servoUsart, 1, 2, CMDType_Ping, NULL);
+            SysTick_DelayMs(100);  /* longer wait for echo + servo response */
+            
+                if (ScanRawForFF_F5(1)) {
+                detected = 1;
+                break;
+            }
+        }
+        
+        if (!detected) {
+            break;  /* No more servo at ID=1 */
+        }
+        
+        found++;
+        printf("  Found servo #%u at ID=1, moving to ID=%u... ", found, temp_id);
+        
+        /* Write new ID to register 0x05 */
+        uint8_t content[2] = {0x05, temp_id};
+        JOHO_PackageBuild_Send(servoUsart, 1, 4, CMDType_Write, content);
+        SysTick_DelayMs(50);  /* Give servo time to save to EEPROM */
+        
+        /* Verify: Ping the new ID using raw scan */
+        RingBuffer_Reset(servoUsart->recvBuf);
+        JOHO_PackageBuild_Send(servoUsart, temp_id, 2, CMDType_Ping, NULL);
+        SysTick_DelayMs(100);
+        
+        if (ScanRawForFF_F5(temp_id)) {
+            printf("OK\n");
+        } else {
+            printf("verify failed\n");
+        }
+        
+        temp_id++;
+        if (found >= 8 || temp_id > 250) {
+            printf("  Reached safety limit (%u servos)\n", found);
+            break;
+        }
+    }
+    
+    printf("\n  Total servos detected: %u\n\n", found);
+    
+    /* ===== Phase 2: Reassign to sequential IDs starting from 1 ===== */
+    if (found > 0) {
+        printf("  Reassigning to sequential IDs...\n");
+        for (uint8_t i = 0; i < found; i++) {
+            uint8_t old_id = 200 + i;
+            uint8_t new_id = i + 1;
+            
+            uint8_t wc[2] = {0x05, new_id};
+            JOHO_PackageBuild_Send(servoUsart, old_id, 4, CMDType_Write, wc);
+            SysTick_DelayMs(50);
+            
+            /* Verify */
+            RingBuffer_Reset(servoUsart->recvBuf);
+            JOHO_PackageBuild_Send(servoUsart, new_id, 2, CMDType_Ping, NULL);
+            SysTick_DelayMs(100);
+            
+            if (ScanRawForFF_F5(new_id)) {
+                printf("  ID=%u -> ID=%u: OK\n", old_id, new_id);
+            } else {
+                printf("  ID=%u -> ID=%u: failed\n", old_id, new_id);
+            }
+        }
+    } else {
+        printf("  No servos found at ID=1.\n");
+    }
+    
+    printf("\r\n========================================\r\n");
+    return found;
+}
+
+/**
+ * @brief Set ALL servos on the bus to a specific ID using broadcast.
+ *
+ * IMPORTANT: Only connect ONE servo to the bus when calling this!
+ * Broadcast ID=254 sends to ALL servos simultaneously.
+ *
+ * @param new_id Target ID (1~250)
+ */
+void SetServoID_Broadcast(uint8_t new_id)
+{
+    uint8_t content[2] = {0x05, new_id};
+    /* FF FF FE 04 03 05 <new_id> <CS> */
+    JOHO_PackageBuild_Send(servoUsart, 0xFE, 4, CMDType_Write, content);
+    SysTick_DelayMs(100);
+    printf("  Broadcast: set servo ID -> %u\n", new_id);
+}
+
+/**
+ * @brief 测试扫描总线上所有ID=1的舵机
+ *
+ * 场景：总线上可能有多个舵机，出厂默认ID都是1。
+ * 本测试逐个探测并临时移走，统计总数。
+ *
+ * 流程：
+ *   1. Ping ID=1，如果能收到回复 → 找到1个舵机
+ *   2. 将该舵机的ID改为临时ID (200, 201, 202...)
+ *   3. 重复步骤1~2，直到Ping ID=1无回复
+ *   4. 统计并打印找到的总数
+ *   5. 最后Ping各临时ID验证
+ *
+ * @return 检测到的舵机总数
+ */
+uint8_t TestScanAllID1Servos(void)
+{
+    uint8_t found = 0;
+    uint8_t temp_id_base = 200;  /* 临时ID起始值 */
+    uint8_t max_scan = 8;        /* 最多扫描8个 */
+
+    printf("\r\n============================================\r\n");
+    printf("  Test: Scan All ID=1 Servos on Bus\r\n");
+    printf("============================================\r\n");
+    printf("  Senerio: Multiple servos with ID=1\r\n");
+    printf("  Strategy: Ping → relocate → repeat\r\n\n");
+
+    /* ===== Phase 1: 逐个探测并移走 ===== */
+    for (uint8_t i = 0; i < max_scan; i++) {
+        uint8_t detected = 0;
+
+        /* 尝试多次Ping以确保能收到回复 */
+        for (uint8_t attempt = 0; attempt < 3; attempt++) {
+            RingBuffer_Reset(servoUsart->recvBuf);
+
+            /* 发Ping到ID=1 */
+            JOHO_PackageBuild_Send(servoUsart, 1, 2, CMDType_Ping, NULL);
+            SysTick_DelayMs(50);
+
+            /* 用原始字节扫描FF F5响应头 */
+            if (ScanRawForFF_F5(1)) {
+                detected = 1;
+                break;
+            }
+        }
+
+        if (!detected) {
+            printf("  [%u] No more servo at ID=1, scan complete.\n", i);
+            break;
+        }
+
+        /* 找到1个舵机，移到临时ID */
+        uint8_t temp_id = temp_id_base + i;
+        found++;
+
+        printf("  [%u] Found #%u at ID=1 → moving to ID=%u ... ",
+               i, found, temp_id);
+
+        /* 写入新ID到寄存器0x05 */
+        uint8_t content[2] = {0x05, temp_id};
+        JOHO_PackageBuild_Send(servoUsart, 1, 4, CMDType_Write, content);
+        SysTick_DelayMs(100);  /* 给舵机时间保存到EEPROM */
+
+        /* ===== 验证: Ping临时ID ===== */
+        RingBuffer_Reset(servoUsart->recvBuf);
+        JOHO_PackageBuild_Send(servoUsart, temp_id, 2, CMDType_Ping, NULL);
+        SysTick_DelayMs(50);
+
+        if (ScanRawForFF_F5(temp_id)) {
+            printf("OK (verified at ID=%u)\n", temp_id);
+        } else {
+            printf("WARNING: verify failed!\n");
+        }
+    }
+
+    /* ===== Phase 2: 报告结果 ===== */
+    printf("\n============================================\n");
+    printf("  Scan Result\n");
+    printf("============================================\n");
+    if (found > 0) {
+        printf("  Total servos found: %u\n", found);
+        printf("  Assigned temp IDs: ");
+        for (uint8_t i = 0; i < found; i++) {
+            printf("%u", temp_id_base + i);
+            if (i < found - 1) printf(", ");
+        }
+        printf("\n");
+
+        /* ===== 验证所有临时ID ===== */
+        printf("\n  --- Verification Ping ---\n");
+        for (uint8_t i = 0; i < found; i++) {
+            uint8_t tid = temp_id_base + i;
+            RingBuffer_Reset(servoUsart->recvBuf);
+            JOHO_PackageBuild_Send(servoUsart, tid, 2, CMDType_Ping, NULL);
+            SysTick_DelayMs(50);
+
+            if (ScanRawForFF_F5(tid)) {
+                printf("  Ping ID=%u: OK\n", tid);
+            } else {
+                printf("  Ping ID=%u: FAIL\n", tid);
+            }
+        }
+    } else {
+        printf("  No servos found!\n");
+        printf("  Please check:\n");
+        printf("    1. Servo power supply\n");
+        printf("    2. USART3 wiring (PB10=TX, PB11=RX)\n");
+        printf("    3. Level shifter / conversion board\n");
+    }
+    printf("============================================\n");
+
+    return found;
+}
+
+/**
+ * @brief 修改单个舵机的ID
+ *
+ * 向指定舵机发送写寄存器指令，将ID改为新值。
+ * 过程:
+ *   1. 发送 Write(reg=0x05, new_id) 到 old_id
+ *   2. 等待EEPROM写入完成 (100ms)
+ *   3. Ping 新ID 验证
+ *
+ * @param old_id  当前舵机ID
+ * @param new_id  新ID (1~250)
+ * @return JOHO_STATUS_SUCCESS=成功, 其他=失败
+ */
+JOHO_STATUS SetServoID_Single(uint8_t old_id, uint8_t new_id)
+{
+    printf("\r\n[SetServoID] Changing ID: %u -> %u ... ", old_id, new_id);
+
+    if (old_id < 1 || old_id > 250 || new_id < 1 || new_id > 250) {
+        printf("ERR: invalid ID range (must be 1~250)\r\n");
+        return JOHO_STATUS_FAIL;
+    }
+
+    /* 清空接收缓冲区 */
+    RingBuffer_Reset(servoUsart->recvBuf);
+
+    /* 发送写ID指令: Write reg=0x05, value=new_id */
+    uint8_t content[2] = {0x05, new_id};
+    JOHO_PackageBuild_Send(servoUsart, old_id, 4, CMDType_Write, content);
+
+    /* 等待舵机写入EEPROM (至少需要50ms) */
+    SysTick_DelayMs(100);
+
+    /* ===== 验证: Ping 新ID ===== */
+    RingBuffer_Reset(servoUsart->recvBuf);
+    JOHO_PackageBuild_Send(servoUsart, new_id, 2, CMDType_Ping, NULL);
+    SysTick_DelayMs(10);
+
+    PackageTypeDef pkg;
+    JOHO_STATUS status = USL_RecvPackage(servoUsart, &pkg);
+
+    if (status == JOHO_STATUS_SUCCESS && pkg.usId == new_id) {
+        printf("OK (verified at ID=%u)\r\n", new_id);
+        return JOHO_STATUS_SUCCESS;
+    } else {
+        printf("FAIL (err=%d)\r\n", status);
+        return status;
+    }
+}
+
+/**
+ * @brief 交互式逐舵机修改ID
+ *
+ * 适用于新舵机(出厂默认ID=1)或已知ID的舵机。
+ * 流程:
+ *   1. 先扫描查找当前总线上有哪些舵机
+ *   2. 逐个询问用户希望把该舵机改成什么ID
+ *   3. 执行修改并验证
+ *
+ * 注意: 此函数会自动扫描ID 1~20并列出在线舵机。
+ *       由于无法在嵌入式端等待用户输入，此版本使用
+ *       预定义的映射表(从ID 1~N 映射到用户指定的新ID列表)。
+ *
+ * @param old_ids      当前舵机ID列表
+ * @param new_ids      目标舵机ID列表
+ * @param count        舵机数量
+ * @return 成功修改的数量
+ */
+uint8_t SetServoIDs_FromList(uint8_t *old_ids, uint8_t *new_ids, uint8_t count)
+{
+    uint8_t success = 0;
+
+    printf("\r\n========================================\r\n");
+    printf("  Batch Set Servo ID (one at a time)\r\n");
+    printf("========================================\r\n");
+
+    for (uint8_t i = 0; i < count; i++) {
+        JOHO_STATUS st = SetServoID_Single(old_ids[i], new_ids[i]);
+        if (st == JOHO_STATUS_SUCCESS) {
+            success++;
+        }
+        /* 每次修改间隔，确保EEPROM稳定 */
+        SysTick_DelayMs(50);
+    }
+
+    printf("\r\n========================================\r\n");
+    printf("  Done: %u/%u IDs changed successfully\r\n", success, count);
+    printf("========================================\r\n");
+
+    return success;
+}
+
+/**
+ * @brief 演示: 逐个修改舵机ID
+ *
+ * 这是一个示例程序，展示如何一步步修改舵机ID。
+ * 修改流程:
+ *   步骤1: 扫描当前总线，发现所有舵机
+ *   步骤2: 将扫描到的舵机逐个改成指定的新ID
+ *   步骤3: 验证所有新ID
+ *
+ * 使用方法:
+ *   在 main.c 中调用 RunSetServoID_Demo()；
+ *   或自定义 old_ids/new_ids 数组后调用 SetServoIDs_FromList()。
+ */
+void RunSetServoID_Demo(void)
+{
+    printf("\r\n========================================\r\n");
+    printf("  Servo ID Modification Demo\r\n");
+    printf("========================================\r\n");
+    printf("\r\n  [Step 1] Scan bus for servos...\r\n");
+
+    /* 扫描总线上有哪些舵机 */
+    uint8_t found_ids[20];
+    uint8_t found = ScanAllServoIDs(found_ids, 20);
+
+    if (found == 0) {
+        printf("\r\n  No servos found. Aborting.\r\n");
+        return;
+    }
+
+    printf("\r\n  [Step 2] Change IDs one by one...\r\n");
+    printf("  Found %u servo(s). Press Enter after each change.\r\n", found);
+
+    /* === 修改方案: 将扫描到的舵机重新编号为 1,2,3... ===
+     *
+     * 示例: 场景1 - 出厂默认ID都是1的舵机
+     *   逐个Ping ID=1 → 改到临时ID → 最后统一分配
+     *   (此场景建议使用 TestScanAllID1Servos())
+     *
+     * 示例: 场景2 - 已知不同ID的舵机，重新规划ID
+     *   例如扫描到 ID=[1,3,5], 想改成 [2,4,6]
+     */
+    printf("\r\n  --- Option A: Sequential reassignment ---\r\n");
+    uint8_t success_a = 0;
+    for (uint8_t i = 0; i < found; i++) {
+        uint8_t new_id = i + 1;  /* 按顺序改为 1,2,3... */
+        JOHO_STATUS st = SetServoID_Single(found_ids[i], new_id);
+        if (st == JOHO_STATUS_SUCCESS) {
+            found_ids[i] = new_id;  /* 更新本地记录的ID */
+            success_a++;
+        }
+        SysTick_DelayMs(50);
+    }
+    printf("\r\n  Option A result: %u/%u OK\r\n", success_a, found);
+
+    /* ===== 验证所有新ID ===== */
+    printf("\r\n  [Step 3] Verification ping...\r\n");
+    uint8_t verified = 0;
+    for (uint8_t i = 0; i < found; i++) {
+        RingBuffer_Reset(servoUsart->recvBuf);
+        JOHO_PackageBuild_Send(servoUsart, found_ids[i], 2, CMDType_Ping, NULL);
+        SysTick_DelayMs(10);
+
+        PackageTypeDef pkg;
+        if (USL_RecvPackage(servoUsart, &pkg) == JOHO_STATUS_SUCCESS &&
+            pkg.usId == found_ids[i]) {
+            printf("  Ping ID=%u: OK\r\n", found_ids[i]);
+            verified++;
+        } else {
+            printf("  Ping ID=%u: FAIL\r\n", found_ids[i]);
+        }
+    }
+    printf("\r\n========================================\r\n");
+    printf("  Demo complete: %u/%u verified\r\n", verified, found);
+    printf("========================================\r\n");
 }

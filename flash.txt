@@ -1,2 +1,2 @@
 pyocd flash build/F407_JOHO.elf  --target stm32f407zgtx
-minicom -D /dev/ttyUSB0 -b 115200
+minicom -D /dev/ttyUSB0 -b 115200 

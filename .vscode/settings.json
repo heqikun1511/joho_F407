@@ -9,5 +9,6 @@
         "/home/amoy/ros2_ws/build/py_pkg",
         "/home/amoy/ros2_ws/install/py_pkg/lib/python3.12/site-packages",
         "/opt/ros/jazzy/lib/python3.12/site-packages"
-    ]
+    ],
+    "cmake.sourceDirectory": "/home/amoy/F407_active/F407_JOHO/Drivers/CMSIS/NN"
 }

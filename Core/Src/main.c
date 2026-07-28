@@ -41,6 +41,24 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+/* ====== 蛇形机器人配置 ====== */
+#define SERVO_ID_SETUP_MODE  0 // 1=按下方宏自动配置单舵机ID, 0=运行蛇形步态
+#define TARGET_SERVO_ID      8
+// 每次只连接一个舵机，在这里填写要写入的ID
+#define SNAKE_JOINT_COUNT  4    // 当前只连接8只舵机，共4个正交双轴关节
+#define GAIT_BASE_ID       1
+#define SPIRAL_HORIZONTAL_AMPLITUDE_DEG 25.0f // 水平轴振幅
+#define SPIRAL_VERTICAL_AMPLITUDE_DEG   25.0f // 垂直轴振幅
+#define SPIRAL_PERIOD_S                  2.0f // 一个完整翻滚周期
+#define SPIRAL_JOINT_PHASE_DEG \
+        (360.0f / SNAKE_JOINT_COUNT)          // 4关节时相邻关节相差90°
+#define SPIRAL_AXIS_PHASE_DEG           90.0f // 水平/垂直轴相差90°
+#define STATUS_POLL_INTERVAL_MS 250 // 每次只读取一个舵机，避免阻塞步态
+
+#if (TARGET_SERVO_ID < 1) || (TARGET_SERVO_ID > 250)
+#error "TARGET_SERVO_ID must be in range 1..250"
+#endif
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -60,6 +78,8 @@ void SystemClock_Config(void);
 /* USER CODE BEGIN PFP */
 // 调试: 打印USART3硬件寄存器状态
 static void USART3_DumpStatus(void);
+// 使用TARGET_SERVO_ID自动配置单舵机ID并Ping验证
+static void RunServoIdSetup(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -208,160 +228,169 @@ int main(void)
   MX_USART6_UART_Init();
   /* USER CODE BEGIN 2 */
 
-  /* === USART1 硬件测试：直接寄存器发送一个字节 ===
-     如果这一步 PA9 有波形/串口能看到 'U'(0x55)，说明USART1硬件没问题
-     如果看不到，CH340接线可能错了 */
-  
-
+  /* === 初始化舵机USART === */
   USART_InitServoUsart(&huart3);
 
-  // ====== 裸数据测试 ======
-  RunServoTest();
-
-  uint8_t servoId = 0;            // 检测到的舵机ID
-  uint8_t found_ids[254];         // 全面扫描结果
-
-  // ====== 1. 全面扫描舵机ID（1~254）==========
-  printf("\r\n========================================\r\n");
-  printf("  开始全面舵机ID扫描...\r\n");
-  printf("========================================\r\n");
-  uint8_t found_count = ScanAllServoIDs(found_ids, 254);
-  
-  if (found_count > 0) {
-      servoId = found_ids[0];  // 使用第一个找到的舵机ID
-      printf("[Init] 总线共发现 %u 个舵机，使用 ID=%u 继续初始化\r\n", 
-             found_count, servoId);
-  } else {
-      printf("[Init] 未找到任何舵机！请检查：\r\n");
-      printf("      1. 舵机供电是否正常\r\n");
-      printf("      2. USART3接线 (PB10=TX, PB11=RX)\r\n");
-      printf("      3. 转接板是否正常工作\r\n");
-      printf("[Init] 强制使用 servoId=1 继续\r\n");
-      servoId = 1;
-  }
-
-  // ====== 2. 使能扭矩 ======
-  printf("\r\n[Init] Torque enable for ID=%d...\r\n", servoId);
-  SET_Torque(servoUsart, servoId, 1);
-  SysTick_DelayMs(200);
-
-  // ====== 3. 转到中间位置(2048=0°)，停顿5秒后读取状态 ======
-  printf("\r\n[Move] Send angle command to center (2048 = 0°)...\r\n");
-  ClearServoRxBuf();
-  USL_SetServoAngle(servoUsart, servoId, 2048.0f, 1000);
-  printf("[Wait] 5 seconds for servo to reach center...\r\n");
-  for (uint8_t i = 5; i > 0; i--) {
-      printf("  %d...\r\n", i);
-      SysTick_DelayMs(1000);
-  }
-
-  // 读取中心位置和各状态
- 
-
-// 
-  // ====== 4. 步态控制器初始化 ======
-  printf("\r\n========== Gait Controller Demo ==========\r\n");
-
-  /* 定义步态控制器 */
-  GaitController gc;
-  uint8_t legCount = 4;  /* 4条腿, 每条腿2个舵机(偏航+俯仰) = 控制8个舵机 */
-
-  /* 初始化 */
-  Gait_Init(&gc, legCount);
-
-  /* ========== ID映射配置 ==========
-   * 顺序映射: servoId开始的连续ID
-   *   Leg0: Yaw=ID(1),   Pitch=ID(2)
-   *   Leg1: Yaw=ID(3),   Pitch=ID(4)
-   *   Leg2: Yaw=ID(5),   Pitch=ID(6)
-   *   Leg3: Yaw=ID(7),   Pitch=ID(8)
+#if SERVO_ID_SETUP_MODE
+  /*
+   * ID配置模式不会进入步态。程序使用TARGET_SERVO_ID广播修改当前
+   * 唯一连接舵机的ID，并自动Ping新ID验证。
    */
-  Gait_SetMappingSequential(&gc, servoId);
-  // 效果同上: Leg0(Yaw=1,Pitch=2), Leg1(Yaw=3,Pitch=4), ...
+  RunServoIdSetup();
+#endif
 
-  /* ========== 选择步态 ========== */
-  /* 先用螺旋翻滚测试所有舵机是否响应,所有腿振幅相同(35°) */
-  //Gait_SetParams(&gc, &GAITFLAT);
-  // Gait_SetParams(&gc, &GAIT_TRIPOD);  /* 三角步态 */
-  // Gait_SetParams(&gc, &GAIT_WAVE);    /* 波浪步态 */
-  // Gait_SetParams(&gc, &GAIT_TRIPOD);  /* 三角步态 */
-  //Gait_SetParams(&gc, &GAIT_WAVE);    /* 波浪步态 */
- // Gait_SetParams(&gc,&GAITFLAT);
-Gait_SetParams(&gc,&GAIT_TEST);//测试id读取与识别，使能俯仰，行波步态
-  /* ========== 使能所有舵机扭矩 ========== */
-  for (uint8_t i = 0; i < legCount; i++) {
-      if (gc.mapping[i].yaw_servo_id != 0)
-          SET_Torque(servoUsart, gc.mapping[i].yaw_servo_id, 1);
-      if (gc.mapping[i].pitch_servo_id != 0)
-          SET_Torque(servoUsart, gc.mapping[i].pitch_servo_id, 1);
+  /* ============================================================
+   *  蛇形机器人螺旋翻滚 + 舵机状态监控
+   *
+   *  配置宏在 USER CODE BEGIN PD 中修改:
+   *    SNAKE_JOINT_COUNT   正交双舵机关节模块数
+   *    GAIT_BASE_ID        起始舵机ID
+   *    STATUS_POLL_INTERVAL_MS 状态轮询间隔(ms)
+   * ============================================================ */
+  printf("\r\n========================================\r\n");
+  printf("  Spiral Rolling Gait + Servo Monitoring\r\n");
+  printf("========================================\r\n");
+  printf("  Joints: %u, Base ID: %u, Status interval: %u ms\r\n",
+         SNAKE_JOINT_COUNT, GAIT_BASE_ID, STATUS_POLL_INTERVAL_MS);
+  printf("========================================\r\n\n");
+
+  GaitController gc;
+  Gait_Init(&gc, SNAKE_JOINT_COUNT);
+
+  /*
+   * 当前实机观察到ID1、ID5产生上下弯曲，因此交换每对舵机的轴映射:
+   * 偶数ID作为平面蜿蜒水平轴H，奇数ID作为保持中位的垂直轴V。
+   * Joint0 H=2/V=1, Joint1 H=4/V=3,
+   * Joint2 H=6/V=5, Joint3 H=8/V=7。
+   */
+  for (uint8_t joint = 0; joint < SNAKE_JOINT_COUNT; joint++) {
+      uint8_t vertical_id = GAIT_BASE_ID + joint * 2;
+      uint8_t horizontal_id = vertical_id + 1;
+      Gait_SetJointMappingEx(
+          &gc, joint,
+          horizontal_id, vertical_id,
+          1, 1,
+          0.0f, 0.0f);
   }
-  SysTick_DelayMs(500);
+
+  /*
+   * 螺旋翻滚:
+   *   theta_H = alpha_H*cos(omega*t + joint*beta)
+   *   theta_V = alpha_V*cos(omega*t + joint*beta + 90deg)
+   * 两个正交轴形成圆周运动，相邻关节的圆周相位依次错开。
+   */
+  Gait_ConfigureSpiralRolling(
+      &gc,
+      SPIRAL_HORIZONTAL_AMPLITUDE_DEG,
+      SPIRAL_VERTICAL_AMPLITUDE_DEG,
+      SPIRAL_PERIOD_S,
+      SPIRAL_JOINT_PHASE_DEG,
+      SPIRAL_AXIS_PHASE_DEG);
+  Gait_SetRampDuration(&gc, 3000);
+  Gait_Restart(&gc);
+
+  uint8_t map_status = Gait_ValidateMapping(&gc);
+  printf("[Map] validate=%u (0=OK)\r\n", map_status);
+  for (uint8_t joint = 0; joint < gc.joint_count; joint++) {
+      printf("[Map] Joint%u H=ID%u(dir=%d,off=%.1f) "
+             "V=ID%u(dir=%d,off=%.1f)\r\n",
+             joint,
+             gc.mapping[joint].yaw_servo_id,
+             gc.mapping[joint].yaw_direction,
+             gc.mapping[joint].yaw_offset_deg,
+             gc.mapping[joint].pitch_servo_id,
+             gc.mapping[joint].pitch_direction,
+             gc.mapping[joint].pitch_offset_deg);
+  }
+
+  uint8_t servo_online[GAIT_MAX_JOINTS][2] = {{0}};
+
+  /* 启动前逐个验证映射，能立即看出缺失、重复或尚未分配的ID。 */
+  for (uint8_t joint = 0; joint < gc.joint_count; joint++) {
+      uint8_t ids[2] = {
+          gc.mapping[joint].yaw_servo_id,
+          gc.mapping[joint].pitch_servo_id
+      };
+      for (uint8_t axis = 0; axis < 2; axis++) {
+          if (ids[axis] == 0) continue;
+          JOHO_STATUS ping_status = US_Ping(servoUsart, ids[axis]);
+          printf("[Bus] Joint%u %s ID=%u %s (status=%u)\r\n",
+                 joint, axis == 0 ? "H" : "V", ids[axis],
+                 ping_status == JOHO_STATUS_SUCCESS ? "ONLINE" : "OFFLINE",
+                 ping_status);
+          if (ping_status == JOHO_STATUS_SUCCESS) {
+              servo_online[joint][axis] = 1;
+              SET_Torque(servoUsart, ids[axis], 1);
+          } else {
+              /*
+               * 掉线轴不加入后续同步写。修复ID或接线后需要重新上电，
+               * 让启动检测重新把该轴加入在线列表。
+               */
+              if (axis == 0) {
+                  gc.mapping[joint].yaw_servo_id = 0;
+              } else {
+                  gc.mapping[joint].pitch_servo_id = 0;
+              }
+          }
+      }
+  }
+
+  uint32_t last_status_poll = 0;
+  uint8_t status_cursor = 0;
 
   while (1)
   {
-    /* === 核心: 步态更新 ===
-     * 传入 HAL_GetTick() 作为时间基准
-     * 内部自动计算每条腿的角度并发送指令到对应的物理舵机
-     */
-    Gait_UpdateSync(&gc, HAL_GetTick());
+    uint32_t tick = HAL_GetTick();
 
-    // 每1秒打印一次
-    static uint32_t lastPrint = 0;
-    if (HAL_GetTick() - lastPrint > 1000) {
-        lastPrint = HAL_GetTick();
+    /* 同步写让映射中的所有舵机在同一控制周期更新目标位置 */
+    Gait_UpdateSync(&gc, tick);
 
-        float t = Gait_GetTime(&gc, HAL_GetTick());
-        printf("t=%.1fs\r\n", t);
-
-        for (uint8_t leg = 0; leg < legCount; leg++) {
-            float theta_y, theta_p;
-            Gait_CalcLeg(&gc, leg, t, &theta_y, &theta_p);
-
-            float theta_y_deg = theta_y * (180.0f / M_PI);
-            float theta_p_deg = theta_p * (180.0f / M_PI);
-            uint16_t raw_y = Gait_RadianToRaw(theta_y);
-            uint16_t raw_p = Gait_RadianToRaw(theta_p);
-
-            printf("  Leg%u: Yaw=%+5.1f°(raw=%4u, ID=%u)  "
-                   "Pitch=%+5.1f°(raw=%4u, ID=%u)\r\n",
-                   leg,
-                   theta_y_deg, raw_y, gc.mapping[leg].yaw_servo_id,
-                   theta_p_deg, raw_p, gc.mapping[leg].pitch_servo_id);
-        }
-
-        /* ========== 每1秒轮询一个舵机的温度+电流 ==========
-         * checkIdx 循环 0~7, 对应 8 个舵机
-         * 偶数→Yaw, 奇数→Pitch, idx/2→leg
-         */
-        static uint8_t checkIdx = 0;
-        uint8_t leg  = checkIdx / 2;
-        uint8_t side = checkIdx & 1;  // 0=Yaw, 1=Pitch
-        uint8_t sid  = side ? gc.mapping[leg].pitch_servo_id
-                            : gc.mapping[leg].yaw_servo_id;
-
-        if (sid != 0) {
-            /* 读取电流 */
-            int16_t current = USL_GetCurrent(servoUsart, sid);
-
-            /* 读取温度: 寄存器 0x3E, 1字节 */
-            int8_t temp = 0;
-            uint8_t tContent[2] = {0x3E, 0x01};
-            JOHO_PackageBuild_Send(servoUsart, sid, 4, CMDType_Read, tContent);
-            SysTick_DelayMs(5);
-            PackageTypeDef tPkg;
-            if (USL_RecvPackage(servoUsart, &tPkg) == JOHO_STATUS_SUCCESS) {
-                temp = (int8_t)tPkg.content[0];
-            }
-
-            printf("  [Check] ID=%2u: Temp=%3d°C, Current=%4d\r\n",
-                   sid, temp, current);
-        }
-
-        checkIdx = (checkIdx + 1) % (legCount * 2);
+    /* LED闪烁: 指示程序运行中 (1Hz) */
+    if ((tick / 500) % 2 == 0) {
+        HAL_GPIO_WritePin(GPIOF, GPIO_PIN_9, GPIO_PIN_RESET);  // DS0亮
+    } else {
+        HAL_GPIO_WritePin(GPIOF, GPIO_PIN_9, GPIO_PIN_SET);    // DS0灭
     }
 
-    SysTick_DelayMs(10);  /* 控制周期 ≈10ms */
+    /* 每次只轮询一个在线舵机，避免一次读取全部状态造成行波停顿。 */
+    if (tick - last_status_poll >= STATUS_POLL_INTERVAL_MS) {
+        last_status_poll = tick;
+        uint8_t slot_count = gc.joint_count * 2;
 
+        for (uint8_t checked = 0; checked < slot_count; checked++) {
+            uint8_t slot = status_cursor;
+            status_cursor = (uint8_t)((status_cursor + 1) % slot_count);
+            uint8_t joint = slot / 2;
+            uint8_t axis = slot & 1;
+
+            if (!servo_online[joint][axis]) continue;
+
+            uint8_t id = axis == 0
+                             ? gc.mapping[joint].yaw_servo_id
+                             : gc.mapping[joint].pitch_servo_id;
+            uint16_t position = 0xFFFF;
+            uint16_t voltage = 0xFFFF;
+            int16_t current = 0;
+            int8_t temperature = INT8_MIN;
+            JOHO_STATUS status = USL_GetServoStatus(
+                servoUsart, id,
+                &position, &voltage, &current, &temperature);
+
+            if (status == JOHO_STATUS_SUCCESS) {
+                printf("[Status] Joint%u %s ID=%u pos=%u "
+                       "voltage=%uV temp=%dC current=%dmA\r\n",
+                       joint, axis == 0 ? "H" : "V", id,
+                       position, voltage, temperature, current);
+            } else {
+                printf("[Status] Joint%u %s ID=%u READ_FAIL status=%u\r\n",
+                       joint, axis == 0 ? "H" : "V", id, status);
+            }
+            break;
+        }
+    }
+
+    /* 控制周期 ~20ms */
+    SysTick_DelayMs(20);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -414,6 +443,70 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/**
+ * @brief  使用TARGET_SERVO_ID配置单个舵机ID，并Ping新ID验证。
+ *
+ * 使用时舵机总线上只能连接一只舵机。每次修改TARGET_SERVO_ID并
+ * 重新编译烧录；程序启动后自动写ID，然后Ping三次。
+ */
+static void RunServoIdSetup(void)
+{
+    printf("\r\n\r\n");
+    printf("============================================\r\n");
+    printf("  AUTO SERVO ID SETUP + PING VERIFY\r\n");
+    printf("============================================\r\n");
+    printf("  Target ID: %u\r\n", TARGET_SERVO_ID);
+    printf("  WARNING  : Connect ONLY ONE servo!\r\n");
+    printf("============================================\r\n");
+
+    uint8_t write_content[2] = {0x05, TARGET_SERVO_ID};
+
+    printf("[1/3] Broadcast write: servo ID -> %u\r\n", TARGET_SERVO_ID);
+    RingBuffer_Reset(servoUsart->recvBuf);
+    JOHO_PackageBuild_Send(servoUsart, JOHO_BROADCAST_ID, 4,
+                           CMDType_Write, write_content);
+
+    printf("[2/3] Waiting for EEPROM save ...\r\n");
+    SysTick_DelayMs(1000);
+
+    JOHO_STATUS ping_status = JOHO_STATUS_FAIL;
+    for (uint8_t attempt = 1; attempt <= 3; attempt++)
+    {
+        printf("[3/3] Ping ID=%u, attempt %u/3 ... ",
+               TARGET_SERVO_ID, attempt);
+        ping_status = US_Ping(servoUsart, TARGET_SERVO_ID);
+        if (ping_status == JOHO_STATUS_SUCCESS)
+        {
+            printf("OK\r\n");
+            break;
+        }
+
+        printf("FAILED (status=%u)\r\n", ping_status);
+        SysTick_DelayMs(100);
+    }
+
+    if (ping_status == JOHO_STATUS_SUCCESS)
+    {
+        printf("\r\n[SUCCESS] Servo ID is %u and Ping is valid.\r\n",
+               TARGET_SERVO_ID);
+    }
+    else
+    {
+        printf("\r\n[FAILED] ID=%u did not answer Ping.\r\n",
+               TARGET_SERVO_ID);
+        printf("Check single-servo wiring and power, then reset the board.\r\n");
+    }
+
+    printf("Change TARGET_SERVO_ID and re-flash for the next servo.\r\n");
+    printf("Power off before replacing the servo.\r\n");
+
+    /* 配置只执行一次，避免循环擦写舵机EEPROM。 */
+    while (1)
+    {
+        SysTick_DelayMs(1000);
+    }
+}
 
 /* USER CODE END 4 */
 
