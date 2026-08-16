@@ -631,58 +631,6 @@ GaitParams myGait = {
 Gait_SetParams(&gc, &myGait);
 ```
 
----
-
-## 代码文件结构
-
-```
-F407_JOHO/
-├── APP/
-│   ├── gait.h              ← 步态控制器头文件（API + 数据结构）
-│   ├── gait.c              ← 步态控制器实现
-│   ├── step.h              ← 旧版单腿螺旋翻滚（保留）
-│   └── step.c              ← 旧版实现（保留）
-├── Core/Src/
-│   └── main.c              ← 主程序，演示步态控制器用法
-├── HARDWARE/
-│   └── uart_servo/
-│       ├── uart_servo_lite.h  ← 底层舵机通讯协议
-│       └── uart_servo_lite.c  ← 发送/接收/解析
-├── Makefile                ← 已添加 APP/gait.c
-└── summary.md              ← 本文件
-```
-
----
-
-## 典型使用流程
-
-```c
-// === 1. 定义控制器 ===
-GaitController gc;
-
-// === 2. 初始化（告诉它有几条腿） ===
-Gait_Init(&gc, 4);        // 4条腿
-
-// === 3. 设置ID映射（逻辑腿 → 物理舵机） ===
-Gait_SetMappingSequential(&gc, 1);  // 舵机ID 1~8
-
-// === 4. 选择步态 ===
-Gait_SetParams(&gc, &GAIT_TRIPOD);
-
-// === 5. 使能扭矩 ===
-for (int i = 0; i < 4; i++) {
-    SET_Torque(servoUsart, gc.mapping[i].yaw_servo_id, 1);
-    SET_Torque(servoUsart, gc.mapping[i].pitch_servo_id, 1);
-}
-
-// === 6. 主循环 ===
-while (1) {
-    Gait_Update(&gc, HAL_GetTick());  // 自动计算+发送
-    SysTick_DelayMs(10);
-}
-```
-
----
 
 ## Gait_Update 内部工作流程
 
@@ -710,38 +658,7 @@ Gait_Update(&gc, HAL_GetTick())
 
 ---
 
-## 常见问题
 
-### Q: 为什么腿不动？
-1. 检查舵机ID映射是否正确 — 用 `US_Ping` 测试每个舵机ID
-2. 检查扭矩是否使能 — `SET_Torque(servoUsart, id, 1)`
-3. 检查步态振幅是否太小 — α 至少 10° (0.17 rad) 才能看到明显运动
-
-### Q: 腿动了但轨迹不对？
-- 检查安装偏移 `offset_deg` 是否设置正确
-- 检查 β（腿间相位差）是否符合你想要的步态模式
-- 检查 φ（yaw-pitch相位差），φ=0 是直线，φ=π/2 是圆
-
-### Q: 如何让机器人走得更快？
-增大 ω（角频率）即可：
-```c
-// 原: ω=2π ≈ 6.28 (T=1s)
-// 改: ω=4π ≈ 12.56 (T=0.5s)，速度快一倍
-gc.params.omega_y = 12.56f;
-gc.params.omega_p = 12.56f;
-```
-
-### Q: 如何让机器人走得更高（抬腿更高）？
-增大 α（振幅）：
-```c
-gc.params.alpha_y = 0.7f;  // ≈40°
-gc.params.alpha_p = 0.7f;  // ≈40°
-```
-
-### Q: 新加的 gait.c 编译不过？
-确保 Makefile 的 C_SOURCES 中包含 `APP/gait.c \`（末尾反斜杠不能少）。
-
----
 
 # 代码改动历程与工程复盘（2026-07-28）
 
@@ -931,6 +848,7 @@ Gait_UpdateSync(&gc, HAL_GetTick());
 一次收集并发送全部在线舵机的位置目标。主循环控制周期约为 20 ms。
 
 #### 教训
+
 
 - 行波的相位精度不只由数学公式决定，也受指令实际到达时间影响；
 - 多节点周期运动应优先使用同步写；
